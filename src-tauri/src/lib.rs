@@ -17,7 +17,7 @@ mod watcher;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use tauri::menu::MenuItem;
+use tauri::menu::{MenuItem, Submenu};
 use tauri::tray::TrayIcon;
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -34,6 +34,10 @@ pub struct AppState {
     pub toggle_item: Mutex<Option<MenuItem<Wry>>>,
     /// The tray "Recent uploads" slots (fixed count), updated after each upload.
     pub recent_items: Mutex<Vec<MenuItem<Wry>>>,
+    /// The tray "Delete an upload" submenu (disabled when nothing is deletable)
+    /// and its fixed slots, one per deletable anonymous upload.
+    pub delete_menu: Mutex<Option<Submenu<Wry>>>,
+    pub delete_items: Mutex<Vec<MenuItem<Wry>>>,
     /// The tray account status item ("Signed in as …" / "Not signed in").
     pub account_item: Mutex<Option<MenuItem<Wry>>>,
     /// The tray icon, so we can flash a busy title while uploading.
@@ -137,7 +141,7 @@ fn run_upload(app: &AppHandle, png_bytes: Vec<u8>) -> Result<Option<String>, Str
                 sign_expires_in: private.then_some(sign_secs),
             };
             match upload::upload_png(png_bytes, Some(&key), opts) {
-                Ok(url) => {
+                Ok(upload::Uploaded { url, .. }) => {
                     app.state::<AppState>().trial.push_recent(&url, private);
                     refresh_recent(app);
                     // The signed URL is a bearer capability; keep it off the
@@ -177,8 +181,8 @@ fn run_upload(app: &AppHandle, png_bytes: Vec<u8>) -> Result<Option<String>, Str
                 return Ok(None);
             }
             match upload::upload_png(png_bytes, None, upload::KeyedOptions::default()) {
-                Ok(url) => {
-                    app.state::<AppState>().trial.commit_reserved(&url);
+                Ok(upload::Uploaded { url, delete }) => {
+                    app.state::<AppState>().trial.commit_reserved(&url, delete);
                     refresh_counter(app);
                     refresh_recent(app);
                     let remaining = app.state::<AppState>().trial.remaining();
@@ -268,16 +272,15 @@ pub fn refresh_account(app: &AppHandle) {
 
 /// Refresh the tray "Recent uploads" slots from persisted state. Filled slots
 /// show the image filename and are clickable (copy the URL); empty slots show
-/// "—" and are disabled.
+/// "—" and are disabled. Also refreshes the "Delete an upload" submenu.
 pub fn refresh_recent(app: &AppHandle) {
-    let recent = app.state::<AppState>().trial.recent_entries();
-    let items = app
-        .state::<AppState>()
-        .recent_items
-        .lock()
-        .ok()
-        .map(|g| g.clone());
+    let st = app.state::<AppState>();
+    let recent = st.trial.recent_entries();
+    let deletable = st.trial.deletable();
+    let items = st.recent_items.lock().ok().map(|g| g.clone());
     let Some(items) = items else { return };
+    let delete_items = st.delete_items.lock().map(|g| g.clone()).unwrap_or_default();
+    let delete_menu = st.delete_menu.lock().ok().and_then(|g| g.clone());
 
     let updates: Vec<(String, bool)> = (0..items.len())
         .map(|i| match recent.get(i) {
@@ -285,12 +288,63 @@ pub fn refresh_recent(app: &AppHandle) {
             None => ("—".to_string(), false),
         })
         .collect();
+    let delete_updates: Vec<(String, bool)> = (0..delete_items.len())
+        .map(|i| match deletable.get(i) {
+            Some((url, _)) => (short_label(url, false), true),
+            None => ("—".to_string(), false),
+        })
+        .collect();
+    let any_deletable = !deletable.is_empty();
 
     let _ = app.run_on_main_thread(move || {
         for (item, (text, enabled)) in items.iter().zip(updates) {
             let _ = item.set_text(text);
             let _ = item.set_enabled(enabled);
         }
+        for (item, (text, enabled)) in delete_items.iter().zip(delete_updates) {
+            let _ = item.set_text(text);
+            let _ = item.set_enabled(enabled);
+        }
+        if let Some(menu) = delete_menu {
+            let _ = menu.set_enabled(any_deletable);
+        }
+    });
+}
+
+/// Delete the `idx`-th deletable anonymous upload (tray "Delete an upload"),
+/// using its delete token, on a background thread. A deleted or already-gone
+/// upload leaves the recent list; a refused token is dropped.
+pub fn delete_recent(app: &AppHandle, idx: usize) {
+    let Some((url, handle)) = app.state::<AppState>().trial.deletable().into_iter().nth(idx) else {
+        return;
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        set_busy(&app, true);
+        let result = upload::delete_anonymous(&handle);
+        set_busy(&app, false);
+        let state = app.state::<AppState>();
+        let trial = &state.trial;
+        match result {
+            Ok(upload::DeleteOutcome::Deleted) => {
+                trial.remove_recent(&url);
+                notify(&app, "Upload deleted", "Its link stops working within a minute.");
+            }
+            Ok(upload::DeleteOutcome::AlreadyGone) => {
+                trial.remove_recent(&url);
+                notify(&app, "Upload already gone", "It was already deleted or has expired.");
+            }
+            Ok(upload::DeleteOutcome::Refused) => {
+                trial.drop_delete_handle(&url);
+                notify(
+                    &app,
+                    "Couldn't delete upload",
+                    "PixelVault didn't accept this upload's delete token.",
+                );
+            }
+            Err(msg) => notify(&app, "Couldn't delete upload", &msg),
+        }
+        refresh_recent(&app);
     });
 }
 
@@ -440,6 +494,8 @@ pub fn run() {
                 counter_item: Mutex::new(None),
                 toggle_item: Mutex::new(None),
                 recent_items: Mutex::new(Vec::new()),
+                delete_menu: Mutex::new(None),
+                delete_items: Mutex::new(Vec::new()),
                 account_item: Mutex::new(None),
                 tray_icon: Mutex::new(None),
                 session: Mutex::new(session),
