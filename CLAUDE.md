@@ -73,8 +73,10 @@ PIXELVAULT_API_BASE=https://api-staging.pixelvault.dev npm run tauri dev
   `KeyedOptions` (`expires_in`; `visibility=private` + `sign_expires_in` when
   private — the server returns the ready-to-paste **signed** URL); else anonymous
   (always public), whose response also carries a one-time `delete_token` →
-  `Uploaded.delete` (`DeleteHandle {id, token}`). `delete_anonymous` sends
-  `DELETE /v1/images/{anon_id}` with that token as the Bearer (no API key).
+  `Uploaded.delete` (`DeleteHandle {id, token}`); keyed uploads return their
+  `img_` id in `Uploaded.id`. `delete_image(id, bearer)` sends
+  `DELETE /v1/images/{id}` with the delete token (anonymous) or the session's
+  API key (signed-in); 401/403 → `DeleteOutcome::Refused`.
   Returns `UploadError::Unauthorized` on 401/403 so the caller clears the
   session + re-prompts; a `402` maps to a "private image limit reached" message.
   Base from `PIXELVAULT_API_BASE`.
@@ -82,14 +84,21 @@ PIXELVAULT_API_BASE=https://api-staging.pixelvault.dev npm run tauri dev
   **private-uploads** preference (`private_uploads` + `sign_expires_secs`, clamped
   to 60s..30d, default 7d) in `<app_config_dir>/state.json`. Anonymous admission
   is atomic: `try_reserve` (compare-exchange) → `commit_reserved` / `release`.
-  Anonymous uploads' delete handles are persisted in `delete_tokens` (keyed by
-  URL, only for URLs still in `recent`); `DeleteHandle::new` rejects anything not
-  shaped like `anon_…` / `pv_del_…`, so a hand-edited file can't steer the request.
+  Each recent entry carries an optional `Deletion`: `Token(DeleteHandle)` for
+  anonymous uploads (persisted in `delete_tokens`) or `Account(AccountUpload {id,
+  email})` for signed-in ones (public ones persisted in `account_uploads`; private
+  ones stay in memory and go on sign-out, like their URLs). Both keyed by URL, only
+  for URLs still in `recent`. `deletable(signed_in_email)` offers account uploads
+  only to the account that made them. `DeleteHandle::new` / `AccountUpload::new`
+  reject anything not shaped like `anon_…`+`pv_del_…` / `img_…`, so a hand-edited
+  file can't steer the request.
 - `tray.rs` — menu-bar icon (transparent template glyph) + menu: status, account
   ("Signed in as …" / "Not signed in"), free-uploads counter, "Recent uploads"
-  click-to-copy, a "Delete an upload" submenu (anonymous uploads with a delete
-  token; `crate::delete_recent` runs on a background thread and drops the entry
-  once deleted or already gone), pause/resume, Account & Settings…, quit.
+  click-to-copy, a "Delete an upload" submenu (`crate::delete_recent` runs on a
+  background thread: token for anonymous, session key for signed-in; drops the
+  entry once deleted or already gone; a refused key is treated as an expired
+  session; `refresh_recent` re-filters it on sign-in/out), pause/resume,
+  Account & Settings…, quit.
 
 ## Key rules & gotchas
 

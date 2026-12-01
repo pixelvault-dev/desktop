@@ -1,8 +1,9 @@
 //! PNG encoding + upload to the PixelVault API.
 //!
 //! - No key → the **keyless** (anonymous) path: temporary (~30-day) upload. The
-//!   response carries a one-time delete token, used by `delete_anonymous`.
+//!   response carries a one-time delete token for `delete_image`.
 //! - With a key → a **keyed** upload; pass `expires_in` for an ephemeral one.
+//!   `delete_image` deletes it with the same key.
 //! Response envelope: `{ "data": { "id": ..., "url": ..., "delete_token"?: ... } }`.
 
 use std::io::Cursor;
@@ -46,9 +47,11 @@ struct UploadData {
     delete_token: Option<String>,
 }
 
-/// A finished upload: the URL to paste and, for a keyless upload, what deletes it.
+/// A finished upload: the URL to paste, its id, and for a keyless upload the
+/// one-time delete token (signed-in uploads are deleted with the account's key).
 pub struct Uploaded {
     pub url: String,
+    pub id: Option<String>,
     pub delete: Option<DeleteHandle>,
 }
 
@@ -132,35 +135,37 @@ pub fn upload_png(
         .json()
         .map_err(|e| UploadError::Failed(format!("bad response: {e}")))?;
     let UploadData { url, branded_url, id, delete_token } = env.data;
-    // Only keyless uploads are deleted with a token; keyed ones use the account.
-    let delete = match (api_key, id, delete_token) {
-        (None, Some(id), Some(token)) => DeleteHandle::new(id, token),
+    // Only keyless uploads come with a delete token; keyed ones use the account.
+    let delete = match (api_key, &id, delete_token) {
+        (None, Some(id), Some(token)) => DeleteHandle::new(id.clone(), token),
         _ => None,
     };
-    Ok(Uploaded { url: branded_url.unwrap_or(url), delete })
+    Ok(Uploaded { url: branded_url.unwrap_or(url), id, delete })
 }
 
-/// Result of deleting a keyless upload with its delete token.
+/// Result of `DELETE /v1/images/{id}`.
 pub enum DeleteOutcome {
     Deleted,
-    /// 404: already deleted or expired.
+    /// 404: already deleted or expired (or not in this account's project).
     AlreadyGone,
-    /// 401: the API did not accept the token.
+    /// 401/403: the delete token or the API key was not accepted.
     Refused,
 }
 
-/// `DELETE /v1/images/{id}` authorized by the upload's own delete token (no API key).
-pub fn delete_anonymous(handle: &DeleteHandle) -> Result<DeleteOutcome, String> {
+/// `DELETE /v1/images/{id}` with `bearer`: a keyless upload's own delete token,
+/// or the signed-in account's API key. `id` must come from a validated handle
+/// (`DeleteHandle` / `AccountUpload`), never from free text.
+pub fn delete_image(id: &str, bearer: &str) -> Result<DeleteOutcome, String> {
     let resp = http_client()
         .map_err(|e| e.message())?
-        .delete(format!("{}/v1/images/{}", api_base(), handle.id))
-        .bearer_auth(&handle.token)
+        .delete(format!("{}/v1/images/{}", api_base(), id))
+        .bearer_auth(bearer)
         .send()
         .map_err(|e| e.to_string())?;
     match resp.status().as_u16() {
         200..=299 => Ok(DeleteOutcome::Deleted),
         404 => Ok(DeleteOutcome::AlreadyGone),
-        401 => Ok(DeleteOutcome::Refused),
+        401 | 403 => Ok(DeleteOutcome::Refused),
         429 => Err("Rate limit reached — try again shortly.".to_string()),
         s => Err(format!("Delete failed ({s}).")),
     }

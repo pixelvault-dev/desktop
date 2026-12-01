@@ -57,7 +57,8 @@ means an upload is in flight.
 - **Sign in** (device login — no password) for **keyed uploads with no trial
   gate**, a **Recent uploads** history in the tray menu, and optional **private,
   signed URLs** (a toggle in Settings — the app hands you a ready-to-paste signed
-  link).
+  link). **Delete an upload** removes your signed-in uploads too, while the same
+  account is signed in.
 - **Ready custom domain:** keyed uploads put the API-provided branded URL on the clipboard; the canonical PixelVault URL remains the fallback.
 
 Links are time-limited by design — this is a *paste-into-your-agent* tool, not

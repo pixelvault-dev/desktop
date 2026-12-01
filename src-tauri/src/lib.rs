@@ -35,7 +35,7 @@ pub struct AppState {
     /// The tray "Recent uploads" slots (fixed count), updated after each upload.
     pub recent_items: Mutex<Vec<MenuItem<Wry>>>,
     /// The tray "Delete an upload" submenu (disabled when nothing is deletable)
-    /// and its fixed slots, one per deletable anonymous upload.
+    /// and its fixed slots, one per deletable recent upload.
     pub delete_menu: Mutex<Option<Submenu<Wry>>>,
     pub delete_items: Mutex<Vec<MenuItem<Wry>>>,
     /// The tray account status item ("Signed in as …" / "Not signed in").
@@ -50,13 +50,13 @@ pub struct AppState {
     pub watching: AtomicBool,
 }
 
-/// The cached signed-in API key, if any.
-fn current_key(app: &AppHandle) -> Option<String> {
+/// The cached signed-in session (email + API key), if any.
+fn current_session(app: &AppHandle) -> Option<auth::Session> {
     app.state::<AppState>()
         .session
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|s| s.api_key.clone()))
+        .and_then(|g| g.clone())
 }
 
 /// Whether a session is currently cached.
@@ -127,10 +127,11 @@ pub fn upload_and_notify(app: &AppHandle, png_bytes: Vec<u8>) -> Result<Option<S
 }
 
 fn run_upload(app: &AppHandle, png_bytes: Vec<u8>) -> Result<Option<String>, String> {
-    match current_key(app) {
+    match current_session(app) {
         // Signed in → keyed, ephemeral (30d) upload; not part of the free trial.
         // Honour the private-uploads preference (signed URLs) from settings.
-        Some(key) => {
+        Some(session) => {
+            let key = session.api_key;
             let (private, sign_secs) = {
                 let trial = &app.state::<AppState>().trial;
                 (trial.private_uploads(), trial.sign_expires_secs())
@@ -141,8 +142,11 @@ fn run_upload(app: &AppHandle, png_bytes: Vec<u8>) -> Result<Option<String>, Str
                 sign_expires_in: private.then_some(sign_secs),
             };
             match upload::upload_png(png_bytes, Some(&key), opts) {
-                Ok(upload::Uploaded { url, .. }) => {
-                    app.state::<AppState>().trial.push_recent(&url, private);
+                Ok(upload::Uploaded { url, id, .. }) => {
+                    // Remember the id with this account so "Delete an upload" can
+                    // remove it later with the same account's key.
+                    let handle = id.and_then(|id| state::AccountUpload::new(id, session.email));
+                    app.state::<AppState>().trial.push_recent(&url, private, handle);
                     refresh_recent(app);
                     // The signed URL is a bearer capability; keep it off the
                     // notification (Notification Center history / lock screen).
@@ -181,7 +185,7 @@ fn run_upload(app: &AppHandle, png_bytes: Vec<u8>) -> Result<Option<String>, Str
                 return Ok(None);
             }
             match upload::upload_png(png_bytes, None, upload::KeyedOptions::default()) {
-                Ok(upload::Uploaded { url, delete }) => {
+                Ok(upload::Uploaded { url, delete, .. }) => {
                     app.state::<AppState>().trial.commit_reserved(&url, delete);
                     refresh_counter(app);
                     refresh_recent(app);
@@ -272,11 +276,13 @@ pub fn refresh_account(app: &AppHandle) {
 
 /// Refresh the tray "Recent uploads" slots from persisted state. Filled slots
 /// show the image filename and are clickable (copy the URL); empty slots show
-/// "—" and are disabled. Also refreshes the "Delete an upload" submenu.
+/// "—" and are disabled. Also refreshes the "Delete an upload" submenu, which
+/// depends on who is signed in (call this after sign-in and sign-out too).
 pub fn refresh_recent(app: &AppHandle) {
+    let email = current_session(app).map(|s| s.email);
     let st = app.state::<AppState>();
     let recent = st.trial.recent_entries();
-    let deletable = st.trial.deletable();
+    let deletable = st.trial.deletable(email.as_deref());
     let items = st.recent_items.lock().ok().map(|g| g.clone());
     let Some(items) = items else { return };
     let delete_items = st.delete_items.lock().map(|g| g.clone()).unwrap_or_default();
@@ -290,7 +296,7 @@ pub fn refresh_recent(app: &AppHandle) {
         .collect();
     let delete_updates: Vec<(String, bool)> = (0..delete_items.len())
         .map(|i| match deletable.get(i) {
-            Some((url, _)) => (short_label(url, false), true),
+            Some((url, private, _)) => (short_label(url, *private), true),
             None => ("—".to_string(), false),
         })
         .collect();
@@ -311,30 +317,42 @@ pub fn refresh_recent(app: &AppHandle) {
     });
 }
 
-/// Delete the `idx`-th deletable anonymous upload (tray "Delete an upload"),
-/// using its delete token, on a background thread. A deleted or already-gone
-/// upload leaves the recent list; a refused token is dropped.
+/// Delete the `idx`-th entry of the tray's "Delete an upload" menu on a background
+/// thread: an anonymous upload with its delete token, a signed-in one with the
+/// signed-in account's API key. A deleted or already-gone upload leaves the
+/// recent list; a refused token is dropped; a refused key means the session
+/// expired (cleared, sign-in prompted), as on upload.
 pub fn delete_recent(app: &AppHandle, idx: usize) {
-    let Some((url, handle)) = app.state::<AppState>().trial.deletable().into_iter().nth(idx) else {
+    let session = current_session(app);
+    let email = session.as_ref().map(|s| s.email.as_str());
+    let Some((url, _, deletion)) = app.state::<AppState>().trial.deletable(email).into_iter().nth(idx) else {
         return;
+    };
+    // `deletable` only offers account uploads to their own (signed-in) account.
+    let (id, bearer) = match &deletion {
+        state::Deletion::Token(h) => (h.id.clone(), h.token.clone()),
+        state::Deletion::Account(a) => match session {
+            Some(s) => (a.id.clone(), s.api_key),
+            None => return,
+        },
     };
     let app = app.clone();
     std::thread::spawn(move || {
         set_busy(&app, true);
-        let result = upload::delete_anonymous(&handle);
+        let result = upload::delete_image(&id, &bearer);
         set_busy(&app, false);
         let state = app.state::<AppState>();
         let trial = &state.trial;
-        match result {
-            Ok(upload::DeleteOutcome::Deleted) => {
+        match (result, &deletion) {
+            (Ok(upload::DeleteOutcome::Deleted), _) => {
                 trial.remove_recent(&url);
                 notify(&app, "Upload deleted", "Its link stops working within a minute.");
             }
-            Ok(upload::DeleteOutcome::AlreadyGone) => {
+            (Ok(upload::DeleteOutcome::AlreadyGone), _) => {
                 trial.remove_recent(&url);
                 notify(&app, "Upload already gone", "It was already deleted or has expired.");
             }
-            Ok(upload::DeleteOutcome::Refused) => {
+            (Ok(upload::DeleteOutcome::Refused), state::Deletion::Token(_)) => {
                 trial.drop_delete_handle(&url);
                 notify(
                     &app,
@@ -342,7 +360,11 @@ pub fn delete_recent(app: &AppHandle, idx: usize) {
                     "PixelVault didn't accept this upload's delete token.",
                 );
             }
-            Err(msg) => notify(&app, "Couldn't delete upload", &msg),
+            (Ok(upload::DeleteOutcome::Refused), state::Deletion::Account(_)) => {
+                handle_unauthorized(&app);
+                return;
+            }
+            (Err(msg), _) => notify(&app, "Couldn't delete upload", &msg),
         }
         refresh_recent(&app);
     });
@@ -390,6 +412,8 @@ fn sign_in_complete(app: AppHandle, email: String, code: String) -> Result<Strin
         *g = Some(session);
     }
     refresh_account(&app);
+    // This account's earlier uploads become deletable again.
+    refresh_recent(&app);
     Ok(email)
 }
 

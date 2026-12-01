@@ -39,7 +39,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         recent_items.push(item);
     }
 
-    // "Delete an upload": anonymous uploads that came with a delete token. Same
+    // "Delete an upload": recent uploads that can be deleted now (anonymous ones
+    // with their token, signed-in ones while their account is signed in). Same
     // fixed-slot scheme; the submenu is disabled while nothing is deletable.
     let mut delete_items = Vec::with_capacity(state::RECENT_LIMIT);
     for i in 0..state::RECENT_LIMIT {
