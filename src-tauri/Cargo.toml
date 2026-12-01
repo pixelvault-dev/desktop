@@ -1,6 +1,6 @@
 [package]
 name = "pixelvault-desktop"
-version = "0.3.3"
+version = "0.3.4"
 description = "Copy an image, paste a hosted URL — PixelVault menubar app"
 authors = ["PixelVault"]
 license = "MIT"
