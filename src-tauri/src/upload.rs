@@ -1,8 +1,9 @@
 //! PNG encoding + upload to the PixelVault API.
 //!
-//! - No key → the **keyless** (anonymous) path: temporary (~30-day) upload.
+//! - No key → the **keyless** (anonymous) path: temporary (~30-day) upload. The
+//!   response carries a one-time delete token, used by `delete_anonymous`.
 //! - With a key → a **keyed** upload; pass `expires_in` for an ephemeral one.
-//! Response envelope: `{ "data": { "url": ... } }`.
+//! Response envelope: `{ "data": { "id": ..., "url": ..., "delete_token"?: ... } }`.
 
 use std::io::Cursor;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::config::api_base;
+use crate::state::DeleteHandle;
 
 /// Upload failure. `Unauthorized` (401/403) is separated so the caller can clear
 /// a revoked/expired key and prompt re-sign-in. Messages are user-safe (never
@@ -37,6 +39,17 @@ struct UploadEnvelope {
 struct UploadData {
     url: String,
     branded_url: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    /// Only on keyless uploads.
+    #[serde(default)]
+    delete_token: Option<String>,
+}
+
+/// A finished upload: the URL to paste and, for a keyless upload, what deletes it.
+pub struct Uploaded {
+    pub url: String,
+    pub delete: Option<DeleteHandle>,
 }
 
 /// Encode raw RGBA8 bytes (as delivered by the clipboard) to a PNG byte vector.
@@ -61,7 +74,7 @@ pub struct KeyedOptions {
     pub sign_expires_in: Option<u64>,
 }
 
-/// Upload a PNG and return the hosted URL.
+/// Upload a PNG and return the hosted URL (plus a delete handle when keyless).
 ///
 /// - `api_key`: `Some` → keyed; `None` → anonymous temporary (always public).
 /// - `opts`: keyed-only knobs (image TTL, private/signed URL). Ignored when
@@ -72,11 +85,8 @@ pub fn upload_png(
     png: Vec<u8>,
     api_key: Option<&str>,
     opts: KeyedOptions,
-) -> Result<String, UploadError> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| UploadError::Failed(e.to_string()))?;
+) -> Result<Uploaded, UploadError> {
+    let client = http_client()?;
 
     let part = reqwest::blocking::multipart::Part::bytes(png)
         .file_name("clipboard.png")
@@ -121,5 +131,44 @@ pub fn upload_png(
     let env: UploadEnvelope = resp
         .json()
         .map_err(|e| UploadError::Failed(format!("bad response: {e}")))?;
-    Ok(env.data.branded_url.unwrap_or(env.data.url))
+    let UploadData { url, branded_url, id, delete_token } = env.data;
+    // Only keyless uploads are deleted with a token; keyed ones use the account.
+    let delete = match (api_key, id, delete_token) {
+        (None, Some(id), Some(token)) => DeleteHandle::new(id, token),
+        _ => None,
+    };
+    Ok(Uploaded { url: branded_url.unwrap_or(url), delete })
+}
+
+/// Result of deleting a keyless upload with its delete token.
+pub enum DeleteOutcome {
+    Deleted,
+    /// 404: already deleted or expired.
+    AlreadyGone,
+    /// 401: the API did not accept the token.
+    Refused,
+}
+
+/// `DELETE /v1/images/{id}` authorized by the upload's own delete token (no API key).
+pub fn delete_anonymous(handle: &DeleteHandle) -> Result<DeleteOutcome, String> {
+    let resp = http_client()
+        .map_err(|e| e.message())?
+        .delete(format!("{}/v1/images/{}", api_base(), handle.id))
+        .bearer_auth(&handle.token)
+        .send()
+        .map_err(|e| e.to_string())?;
+    match resp.status().as_u16() {
+        200..=299 => Ok(DeleteOutcome::Deleted),
+        404 => Ok(DeleteOutcome::AlreadyGone),
+        401 => Ok(DeleteOutcome::Refused),
+        429 => Err("Rate limit reached — try again shortly.".to_string()),
+        s => Err(format!("Delete failed ({s}).")),
+    }
+}
+
+fn http_client() -> Result<reqwest::blocking::Client, UploadError> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| UploadError::Failed(e.to_string()))
 }

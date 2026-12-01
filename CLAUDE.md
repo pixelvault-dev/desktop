@@ -72,16 +72,24 @@ PIXELVAULT_API_BASE=https://api-staging.pixelvault.dev npm run tauri dev
 - `upload.rs` — RGBA→PNG encode + multipart `POST /v1/images`. Keyed = Bearer +
   `KeyedOptions` (`expires_in`; `visibility=private` + `sign_expires_in` when
   private — the server returns the ready-to-paste **signed** URL); else anonymous
-  (always public). Returns `UploadError::Unauthorized` on 401/403 so the caller
-  clears the session + re-prompts; a `402` maps to a "private image limit reached"
-  message. Base from `PIXELVAULT_API_BASE`.
+  (always public), whose response also carries a one-time `delete_token` →
+  `Uploaded.delete` (`DeleteHandle {id, token}`). `delete_anonymous` sends
+  `DELETE /v1/images/{anon_id}` with that token as the Bearer (no API key).
+  Returns `UploadError::Unauthorized` on 401/403 so the caller clears the
+  session + re-prompts; a `402` maps to a "private image limit reached" message.
+  Base from `PIXELVAULT_API_BASE`.
 - `state.rs` — `TrialState`: free-upload counter (limit 5) + last 5 URLs + the
   **private-uploads** preference (`private_uploads` + `sign_expires_secs`, clamped
   to 60s..30d, default 7d) in `<app_config_dir>/state.json`. Anonymous admission
   is atomic: `try_reserve` (compare-exchange) → `commit_reserved` / `release`.
+  Anonymous uploads' delete handles are persisted in `delete_tokens` (keyed by
+  URL, only for URLs still in `recent`); `DeleteHandle::new` rejects anything not
+  shaped like `anon_…` / `pv_del_…`, so a hand-edited file can't steer the request.
 - `tray.rs` — menu-bar icon (transparent template glyph) + menu: status, account
   ("Signed in as …" / "Not signed in"), free-uploads counter, "Recent uploads"
-  click-to-copy, pause/resume, Account & Settings…, quit.
+  click-to-copy, a "Delete an upload" submenu (anonymous uploads with a delete
+  token; `crate::delete_recent` runs on a background thread and drops the entry
+  once deleted or already gone), pause/resume, Account & Settings…, quit.
 
 ## Key rules & gotchas
 

@@ -1,7 +1,7 @@
 //! Menubar (tray) icon + menu.
 
 use tauri::image::Image;
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager};
 
@@ -39,6 +39,21 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         recent_items.push(item);
     }
 
+    // "Delete an upload": anonymous uploads that came with a delete token. Same
+    // fixed-slot scheme; the submenu is disabled while nothing is deletable.
+    let mut delete_items = Vec::with_capacity(state::RECENT_LIMIT);
+    for i in 0..state::RECENT_LIMIT {
+        let item = MenuItemBuilder::with_id(format!("delete-{i}"), "—")
+            .enabled(false)
+            .build(app)?;
+        delete_items.push(item);
+    }
+    let mut delete_builder = SubmenuBuilder::with_id(app, "delete-menu", "Delete an upload");
+    for item in &delete_items {
+        delete_builder = delete_builder.item(item);
+    }
+    let delete_menu = delete_builder.enabled(false).build()?;
+
     let toggle = MenuItemBuilder::with_id("toggle", "Pause watching").build(app)?;
     let settings = MenuItemBuilder::with_id("settings", "Account & Settings…").build(app)?;
     let quit = MenuItemBuilder::with_id("quit", "Quit PixelVault").build(app)?;
@@ -53,6 +68,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         builder = builder.item(item);
     }
     let menu = builder
+        .item(&delete_menu)
         .separator()
         .item(&toggle)
         .item(&settings)
@@ -66,6 +82,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         *st.counter_item.lock().unwrap() = Some(counter.clone());
         *st.toggle_item.lock().unwrap() = Some(toggle.clone());
         *st.recent_items.lock().unwrap() = recent_items;
+        *st.delete_items.lock().unwrap() = delete_items;
+        *st.delete_menu.lock().unwrap() = Some(delete_menu.clone());
         *st.account_item.lock().unwrap() = Some(account.clone());
     }
 
@@ -98,6 +116,11 @@ fn handle_menu(app: &AppHandle, id: &str) {
         _ if id.starts_with("recent-") && id != "recent-header" => {
             if let Ok(idx) = id["recent-".len()..].parse::<usize>() {
                 copy_recent(app, idx);
+            }
+        }
+        _ if id.starts_with("delete-") && id != "delete-menu" => {
+            if let Ok(idx) = id["delete-".len()..].parse::<usize>() {
+                crate::delete_recent(app, idx);
             }
         }
         _ => {}

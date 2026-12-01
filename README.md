@@ -52,6 +52,8 @@ means an upload is in flight.
 
 - **Without signing in:** an anonymous free trial — **5 uploads**, after which the
   app prompts you to sign in. Links are public and **time-limited (~30 days)**.
+  To take one down sooner, use **Delete an upload** in the tray menu: the app keeps
+  each anonymous upload's one-time delete token for exactly that.
 - **Sign in** (device login — no password) for **keyed uploads with no trial
   gate**, a **Recent uploads** history in the tray menu, and optional **private,
   signed URLs** (a toggle in Settings — the app hands you a ready-to-paste signed
