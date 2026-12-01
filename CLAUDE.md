@@ -141,11 +141,16 @@ empty `APPLE_CERTIFICATE` makes the Tauri bundler fail; hence the conditional
 
 ## Distribution
 
-- **Releases:** push a `v*` tag → CI builds + attaches a draft GitHub Release;
-  publish it manually.
+- **Releases:** bump `version` in `package.json`, `src-tauri/tauri.conf.json`,
+  `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock` (one PR), merge, then push a
+  `v*` tag on `main` → CI builds + attaches a draft GitHub Release; publish it
+  manually. After publishing, bump the two pinned copies below in the same pass:
 - **Homebrew:** `brew install --cask pixelvault-dev/tap/pixelvault` (tap repo
   `pixelvault-dev/homebrew-tap`, `Casks/pixelvault.rb`). Bump `version` + `sha256`
-  per release (automatable via `update-cask.yml`).
+  (of the published `PixelVault_<v>_universal.dmg`) per release; `update-cask.yml`
+  would automate it but is off, which is how the cask sat on 0.3.1 through 0.3.2.
 - **Landing page + comparison blog post:** `pixelvault.dev/desktop` and
   `/blog/images-into-cloud-coding-agents`, in the main `pixelvault` repo (`apps/web`).
+  The "Download for macOS" button links a versioned DMG: bump `DESKTOP_VERSION` in
+  `apps/web/src/pages/desktop.astro` once the release is published.
 - **In-agent skill:** `/pixelvault-desktop` in the `pixelvault-dev/skill` plugin.
