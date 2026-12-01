@@ -9,10 +9,14 @@
 //! `state.json` (see `persist`) and are dropped from memory on sign-out. Public
 //! URLs are harmless to persist and behave as before.
 //!
-//! Anonymous uploads also carry a one-time **delete token** from the API, which
-//! the tray's "Delete an upload" menu uses. It is persisted next to its public
-//! URL (in the owner-only `state.json`) so an upload can still be taken down
-//! after a restart: it can only delete that one public, already-expiring image.
+//! Every upload can be deleted from the tray's "Delete an upload" menu:
+//! - **anonymous** uploads with the one-time **delete token** the API returned,
+//!   persisted next to the public URL (in the owner-only `state.json`) so it
+//!   still works after a restart; it can only delete that one public,
+//!   already-expiring image;
+//! - **signed-in** uploads with the account's API key. Their `img_` id is kept
+//!   with the uploading account's email, and they are only offered while that
+//!   same account is signed in.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -48,6 +52,37 @@ impl DeleteHandle {
     }
 }
 
+/// A signed-in upload: its `img_` id and the email of the account that made it.
+/// Deleted with that account's API key, so it is only offered while that
+/// account is the one signed in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccountUpload {
+    pub id: String,
+    pub email: String,
+}
+
+impl AccountUpload {
+    /// Same shape check as `DeleteHandle::new`: only an `img_` id reaches a request path.
+    pub fn new(id: String, email: String) -> Option<Self> {
+        let upload = Self { id, email };
+        upload.is_valid().then_some(upload)
+    }
+
+    fn is_valid(&self) -> bool {
+        !self.email.is_empty()
+            && self.id.strip_prefix("img_").is_some_and(|rest| {
+                !rest.is_empty() && rest.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+    }
+}
+
+/// How a recent upload can be deleted.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Deletion {
+    Token(DeleteHandle),
+    Account(AccountUpload),
+}
+
 /// Number of anonymous uploads before we prompt the user to sign in.
 pub const FREE_UPLOAD_LIMIT: u32 = 5;
 
@@ -80,6 +115,9 @@ struct Persisted {
     /// Delete handles of anonymous uploads still in `recent`, keyed by URL.
     #[serde(default)]
     delete_tokens: BTreeMap<String, DeleteHandle>,
+    /// Signed-in public uploads still in `recent`, keyed by URL.
+    #[serde(default)]
+    account_uploads: BTreeMap<String, AccountUpload>,
 }
 
 // A manual `Default` (not derived) so the no-state-file case matches the serde
@@ -94,18 +132,18 @@ impl Default for Persisted {
             private_uploads: false,
             sign_expires_secs: DEFAULT_SIGN_EXPIRES_SECS,
             delete_tokens: BTreeMap::new(),
+            account_uploads: BTreeMap::new(),
         }
     }
 }
 
 /// An entry in the in-memory recent list. `private` marks a signed (capability)
-/// URL that must not be written to disk; `delete` is set for anonymous uploads
-/// that came back with a delete token.
+/// URL that must not be written to disk; `delete` says how it can be deleted.
 #[derive(Clone)]
 struct RecentEntry {
     url: String,
     private: bool,
-    delete: Option<DeleteHandle>,
+    delete: Option<Deletion>,
 }
 
 pub struct TrialState {
@@ -133,11 +171,16 @@ impl TrialState {
             .unwrap_or_default();
         // Everything on disk is public (private URLs are never persisted).
         let mut tokens = persisted.delete_tokens;
+        let mut accounts = persisted.account_uploads;
         let recent = persisted
             .recent
             .into_iter()
             .map(|url| RecentEntry {
-                delete: tokens.remove(&url).filter(DeleteHandle::is_valid),
+                delete: tokens
+                    .remove(&url)
+                    .filter(DeleteHandle::is_valid)
+                    .map(Deletion::Token)
+                    .or_else(|| accounts.remove(&url).filter(AccountUpload::is_valid).map(Deletion::Account)),
                 url,
                 private: false,
             })
@@ -239,24 +282,34 @@ impl TrialState {
     /// its delete handle, when the API returned one) and persist. (The counter
     /// was already incremented by `try_reserve`.)
     pub fn commit_reserved(&self, url: &str, delete: Option<DeleteHandle>) {
-        self.push_recent_entry(url, false, delete);
+        self.push_recent_entry(url, false, delete.map(Deletion::Token));
         self.persist();
     }
 
-    /// Record a keyed (signed-in) upload URL. Private signed URLs are kept in
-    /// memory for the tray but excluded from `state.json` by `persist`.
-    pub fn push_recent(&self, url: &str, private: bool) {
-        self.push_recent_entry(url, private, None);
+    /// Record a keyed (signed-in) upload URL and, when the API returned its id,
+    /// what deletes it. Private signed URLs (and their handle) are kept in memory
+    /// for the tray but excluded from `state.json` by `persist`.
+    pub fn push_recent(&self, url: &str, private: bool, upload: Option<AccountUpload>) {
+        self.push_recent_entry(url, private, upload.map(Deletion::Account));
         self.persist();
     }
 
-    /// Recent uploads that can be deleted, as `(url, handle)`, most-recent-first.
-    pub fn deletable(&self) -> Vec<(String, DeleteHandle)> {
+    /// Recent uploads that can be deleted right now, as `(url, private, how)`,
+    /// most-recent-first: anonymous ones always (they carry their token), signed-in
+    /// ones only while the account that uploaded them is the one signed in.
+    pub fn deletable(&self, signed_in_email: Option<&str>) -> Vec<(String, bool, Deletion)> {
         self.recent
             .lock()
             .map(|r| {
                 r.iter()
-                    .filter_map(|e| e.delete.clone().map(|d| (e.url.clone(), d)))
+                    .filter(|e| match &e.delete {
+                        Some(Deletion::Token(_)) => true,
+                        Some(Deletion::Account(a)) => {
+                            signed_in_email.is_some_and(|m| m.eq_ignore_ascii_case(&a.email))
+                        }
+                        None => false,
+                    })
+                    .filter_map(|e| e.delete.clone().map(|d| (e.url.clone(), e.private, d)))
                     .collect()
             })
             .unwrap_or_default()
@@ -289,7 +342,7 @@ impl TrialState {
         self.persist();
     }
 
-    fn push_recent_entry(&self, url: &str, private: bool, delete: Option<DeleteHandle>) {
+    fn push_recent_entry(&self, url: &str, private: bool, delete: Option<Deletion>) {
         if let Ok(mut r) = self.recent.lock() {
             r.retain(|e| e.url != url); // de-dupe if the same URL recurs
             r.insert(
@@ -310,17 +363,25 @@ impl TrialState {
     /// the disk.
     fn persist(&self) {
         let _guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (recent, delete_tokens) = self
+        let (recent, delete_tokens, account_uploads) = self
             .recent
             .lock()
             .map(|r| {
                 let public = r.iter().filter(|e| !e.private);
-                (
-                    public.clone().map(|e| e.url.clone()).collect(),
-                    public
-                        .filter_map(|e| e.delete.clone().map(|d| (e.url.clone(), d)))
-                        .collect(),
-                )
+                let mut tokens = BTreeMap::new();
+                let mut accounts = BTreeMap::new();
+                for e in public.clone() {
+                    match &e.delete {
+                        Some(Deletion::Token(t)) => {
+                            tokens.insert(e.url.clone(), t.clone());
+                        }
+                        Some(Deletion::Account(a)) => {
+                            accounts.insert(e.url.clone(), a.clone());
+                        }
+                        None => {}
+                    }
+                }
+                (public.map(|e| e.url.clone()).collect(), tokens, accounts)
             })
             .unwrap_or_default();
         let snapshot = Persisted {
@@ -329,6 +390,7 @@ impl TrialState {
             private_uploads: self.private_uploads(),
             sign_expires_secs: self.sign_expires_secs(),
             delete_tokens,
+            account_uploads,
         };
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -409,7 +471,7 @@ mod tests {
         {
             let s = TrialState::load(dir.clone());
             s.commit_reserved("https://img/pub.png", None); // public
-            s.push_recent("https://img/cp/i/secret.png?sig=abc", true); // private
+            s.push_recent("https://img/cp/i/secret.png?sig=abc", true, None); // private
             assert_eq!(s.recent().len(), 2, "both are visible in-memory for the tray");
         }
         // Reloaded from disk: the signed (private) URL must be gone.
@@ -420,8 +482,8 @@ mod tests {
     #[test]
     fn forget_private_recent_drops_only_private() {
         let s = TrialState::load(temp_dir());
-        s.push_recent("https://img/pub.png", false);
-        s.push_recent("https://img/priv.png?sig=x", true);
+        s.push_recent("https://img/pub.png", false, None);
+        s.push_recent("https://img/priv.png?sig=x", true, None);
         assert_eq!(s.recent().len(), 2);
         s.forget_private_recent();
         assert_eq!(s.recent(), vec!["https://img/pub.png".to_string()]);
@@ -440,7 +502,7 @@ mod tests {
         assert_eq!(s.recent(), vec!["https://img/a.png".to_string()]);
         assert!(!s.private_uploads());
         assert_eq!(s.sign_expires_secs(), DEFAULT_SIGN_EXPIRES_SECS);
-        assert!(s.deletable().is_empty());
+        assert!(s.deletable(None).is_empty());
     }
 
     fn handle(n: u8) -> DeleteHandle {
@@ -458,10 +520,10 @@ mod tests {
         }
         let s = TrialState::load(dir.clone());
         assert_eq!(
-            s.deletable(),
+            s.deletable(None),
             vec![
-                ("https://img/anonymous/b.png".to_string(), handle(2)),
-                ("https://img/anonymous/a.png".to_string(), handle(1)),
+                ("https://img/anonymous/b.png".to_string(), false, Deletion::Token(handle(2))),
+                ("https://img/anonymous/a.png".to_string(), false, Deletion::Token(handle(1))),
             ]
         );
         // A deleted upload leaves the list with its token; a refused token is
@@ -469,7 +531,7 @@ mod tests {
         s.remove_recent("https://img/anonymous/b.png");
         s.drop_delete_handle("https://img/anonymous/a.png");
         let s = TrialState::load(dir);
-        assert!(s.deletable().is_empty());
+        assert!(s.deletable(None).is_empty());
         assert_eq!(
             s.recent(),
             vec!["https://img/anonymous/c.png".to_string(), "https://img/anonymous/a.png".to_string()]
@@ -497,6 +559,50 @@ mod tests {
             r#"{"uploads":1,"recent":["https://img/a.png"],"delete_tokens":{"https://img/a.png":{"id":"anon_x/../y","token":"pv_del_AAAA"}}}"#,
         )
         .unwrap();
-        assert!(TrialState::load(dir).deletable().is_empty());
+        assert!(TrialState::load(dir).deletable(None).is_empty());
+    }
+
+    fn account(id: &str, email: &str) -> AccountUpload {
+        AccountUpload::new(id.into(), email.into()).unwrap()
+    }
+
+    #[test]
+    fn signed_in_uploads_are_deletable_only_by_their_own_account() {
+        let dir = temp_dir();
+        {
+            let s = TrialState::load(dir.clone());
+            s.push_recent("https://img/p/a.png", false, Some(account("img_a1", "me@example.com")));
+            s.push_recent("https://img/p/b.png", false, Some(account("img_b2", "other@example.com")));
+            s.push_recent("https://img/cp/c.png?sig=x", true, Some(account("img_c3", "me@example.com")));
+            s.commit_reserved("https://img/anonymous/d.png", Some(handle(4)));
+        }
+        // After a restart the private entry (and its handle) is gone; the public
+        // signed-in ones keep their account, the anonymous one its token.
+        let s = TrialState::load(dir);
+        let urls = |v: Vec<(String, bool, Deletion)>| v.into_iter().map(|(u, _, _)| u).collect::<Vec<_>>();
+        assert_eq!(
+            urls(s.deletable(Some("ME@example.com"))),
+            vec!["https://img/anonymous/d.png", "https://img/p/a.png"]
+        );
+        assert_eq!(urls(s.deletable(None)), vec!["https://img/anonymous/d.png"]);
+        assert_eq!(
+            urls(s.deletable(Some("other@example.com"))),
+            vec!["https://img/anonymous/d.png", "https://img/p/b.png"]
+        );
+        assert_eq!(s.recent().len(), 3);
+    }
+
+    #[test]
+    fn account_uploads_reject_ids_not_shaped_like_the_api() {
+        assert!(AccountUpload::new("img_abc123".into(), "me@example.com".into()).is_some());
+        for (id, email) in [
+            ("anon_abc123", "me@example.com"),
+            ("img_../keys", "me@example.com"),
+            ("img_ABC", "me@example.com"),
+            ("img_", "me@example.com"),
+            ("img_abc123", ""),
+        ] {
+            assert!(AccountUpload::new(id.into(), email.into()).is_none(), "{id} {email}");
+        }
     }
 }
