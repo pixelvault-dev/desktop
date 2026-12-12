@@ -110,3 +110,6 @@ jobs:
             src-tauri/target/**/release/bundle/**/*.deb
             src-tauri/target/**/release/bundle/**/*.AppImage
           if-no-files-found: warn
+          # Test builds. The 90-day default filled the org's 0.5 GB of Actions
+          # storage; past that, uploads are blocked ($0 budget).
+          retention-days: 7
